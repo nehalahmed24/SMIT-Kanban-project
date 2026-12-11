@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   closestCorners,
   DndContext,
@@ -14,6 +14,7 @@ import {
   type DragStartEvent,
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
+import { AlertCircle, LogOut } from "lucide-react";
 import {
   addCard,
   createInitialBoard,
@@ -25,17 +26,47 @@ import {
   type NewCardInput,
   type ThemeMode,
 } from "@/lib/board";
+import {
+  createCardInDb,
+  deleteCardInDb,
+  renameColumnInDb,
+  syncMovedCardsInDb,
+} from "@/lib/supabase/board-db";
+import { createClient } from "@/lib/supabase/client";
 import { AddCardModal } from "./AddCardModal";
 import { CardSurface } from "./KanbanCard";
 import { KanbanColumn } from "./KanbanColumn";
 import { ThemeToggle } from "./ThemeToggle";
 
+interface MeridianBoardProps {
+  initialBoard?: BoardState;
+  userId?: string;
+  userEmail?: string;
+  schemaMissing?: boolean;
+  initialError?: string | null;
+}
+
 /** Single-board Kanban workspace for Meridian. */
-export function MeridianBoard() {
-  const [board, setBoard] = useState<BoardState>(() => createInitialBoard());
+export function MeridianBoard({
+  initialBoard,
+  userId,
+  userEmail,
+  schemaMissing = false,
+  initialError = null,
+}: MeridianBoardProps) {
+  const [board, setBoard] = useState<BoardState>(
+    () => initialBoard ?? createInitialBoard()
+  );
   const [theme, setTheme] = useState<ThemeMode>("day");
   const [activeCardId, setActiveCardId] = useState<string | null>(null);
   const [addingToColumnId, setAddingToColumnId] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(initialError);
+  const dragStartBoardRef = useRef<BoardState | null>(null);
+
+  const supabase = useMemo(
+    () => (userId && !schemaMissing ? createClient() : null),
+    [userId, schemaMissing]
+  );
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -75,6 +106,7 @@ export function MeridianBoard() {
   );
 
   function handleDragStart(event: DragStartEvent) {
+    dragStartBoardRef.current = board;
     setActiveCardId(String(event.active.id));
   }
 
@@ -104,28 +136,104 @@ export function MeridianBoard() {
 
   function handleDragEnd(event: DragEndEvent) {
     const { active, over } = event;
+    const beforeBoard = dragStartBoardRef.current ?? board;
+    dragStartBoardRef.current = null;
     setActiveCardId(null);
-    if (!over) return;
 
     const activeId = String(active.id);
-    const overId = String(over.id);
-    if (activeId === overId) return;
+    const overId = over ? String(over.id) : null;
+    const nextBoard =
+      overId && activeId !== overId ? moveCard(board, activeId, overId) : board;
 
-    setBoard((prev) => moveCard(prev, activeId, overId));
+    if (nextBoard !== board) {
+      setBoard(nextBoard);
+    }
+
+    if (supabase && userId) {
+      setSyncError(null);
+      void syncMovedCardsInDb(
+        supabase,
+        userId,
+        beforeBoard.columns,
+        nextBoard.columns
+      ).catch((err: unknown) => {
+        setSyncError(
+          err instanceof Error ? err.message : "Failed to save card position."
+        );
+      });
+    }
+  }
+
+  function handleDragCancel() {
+    if (dragStartBoardRef.current) {
+      setBoard(dragStartBoardRef.current);
+      dragStartBoardRef.current = null;
+    }
+    setActiveCardId(null);
   }
 
   function handleRenameColumn(columnId: string, title: string) {
-    setBoard((prev) => renameColumn(prev, columnId, title));
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    setBoard((prev) => renameColumn(prev, columnId, trimmed));
+
+    if (supabase && userId) {
+      setSyncError(null);
+      void renameColumnInDb(supabase, userId, columnId, trimmed).catch(
+        (err: unknown) => {
+          setSyncError(
+            err instanceof Error ? err.message : "Failed to rename column."
+          );
+        }
+      );
+    }
   }
 
   function handleDeleteCard(columnId: string, cardId: string) {
-    setBoard((prev) => deleteCard(prev, columnId, cardId));
+    const nextBoard = deleteCard(board, columnId, cardId);
+    setBoard(nextBoard);
+
+    if (supabase && userId) {
+      const updatedCol = nextBoard.columns.find((c) => c.id === columnId);
+      setSyncError(null);
+      void deleteCardInDb(
+        supabase,
+        userId,
+        cardId,
+        updatedCol?.cards ?? []
+      ).catch((err: unknown) => {
+        setSyncError(
+          err instanceof Error ? err.message : "Failed to delete card."
+        );
+      });
+    }
   }
 
   function handleCreateCard(input: NewCardInput) {
     if (!addingToColumnId) return;
-    setBoard((prev) => addCard(prev, addingToColumnId, input));
+    const columnId = addingToColumnId;
+    const targetCol = board.columns.find((c) => c.id === columnId);
+    const position = targetCol?.cards.length ?? 0;
+    const cardId = crypto.randomUUID();
+
+    setBoard((prev) => addCard(prev, columnId, input, cardId));
     setAddingToColumnId(null);
+
+    if (supabase && userId) {
+      setSyncError(null);
+      void createCardInDb(
+        supabase,
+        userId,
+        columnId,
+        cardId,
+        input,
+        position
+      ).catch((err: unknown) => {
+        setSyncError(
+          err instanceof Error ? err.message : "Failed to create card."
+        );
+      });
+    }
   }
 
   return (
@@ -159,14 +267,70 @@ export function MeridianBoard() {
             </div>
           </div>
 
-          <ThemeToggle
-            theme={theme}
-            onToggle={() => setTheme((prev) => (prev === "day" ? "night" : "day"))}
-          />
+          <div className="flex items-center gap-2.5">
+            {userId && (
+              <div className="flex items-center gap-2">
+                {userEmail && (
+                  <span className="hidden text-xs text-[var(--text-secondary)] sm:inline">
+                    {userEmail}
+                  </span>
+                )}
+                <form action="/auth/signout" method="post">
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-primary)] shadow-xs transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-card-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+                  >
+                    <LogOut className="h-3.5 w-3.5 text-[var(--text-secondary)]" aria-hidden="true" />
+                    <span>Sign out</span>
+                  </button>
+                </form>
+              </div>
+            )}
+            <ThemeToggle
+              theme={theme}
+              onToggle={() => setTheme((prev) => (prev === "day" ? "night" : "day"))}
+            />
+          </div>
         </div>
       </header>
 
       <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col px-4 py-6 sm:px-7">
+        {schemaMissing && (
+          <div
+            role="status"
+            className="mb-4 flex items-start gap-2.5 rounded-xl border border-[var(--accent-secondary-border)] bg-[var(--accent-secondary-tint)] px-4 py-3 text-xs text-[var(--text-primary)]"
+          >
+            <AlertCircle
+              className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-secondary)]"
+              aria-hidden="true"
+            />
+            <div>
+              <p className="font-semibold">
+                Supabase connected — database tables not created yet.
+              </p>
+              <p className="mt-0.5 text-[var(--text-secondary)]">
+                Run <code>supabase/schema.sql</code> in your Supabase Dashboard SQL Editor, then reload this page to persist columns and cards.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {syncError && (
+          <div
+            role="alert"
+            className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--danger)]/30 bg-[var(--danger-tint)] px-4 py-2.5 text-xs text-[var(--danger)]"
+          >
+            <span>{syncError}</span>
+            <button
+              type="button"
+              onClick={() => setSyncError(null)}
+              className="font-semibold underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         <DndContext
           id="meridian-kanban-board"
           sensors={sensors}
@@ -174,7 +338,7 @@ export function MeridianBoard() {
           onDragStart={handleDragStart}
           onDragOver={handleDragOver}
           onDragEnd={handleDragEnd}
-          onDragCancel={() => setActiveCardId(null)}
+          onDragCancel={handleDragCancel}
         >
           <div className="flex-1 overflow-x-auto pb-4">
             <div className="grid min-w-[1100px] grid-cols-5 gap-4 lg:min-w-0">
